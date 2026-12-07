@@ -1,0 +1,316 @@
+const { normalizeCues, currentCue, grade, percent, wav16 } = PracticeCore;
+const API = 'http://127.0.0.1:8765';
+const $ = (id) => document.getElementById(id);
+let port = null, tabId = null, videoId = null, generation = 0;
+let cues = [], rows = [], active = -1, attempt = null, controller = null;
+let lastScroll = 0, loadTimer = null, reconnectTimer = null;
+let windowId = null;
+const pendingPauses = new Map();
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function status(message) { $('status').textContent = message; }
+function stamp(seconds) { return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`; }
+function send(message) {
+  if (!port) throw new Error('请刷新 YouTube 页面后重新打开插件。');
+  port.postMessage(message);
+}
+function cancelAttempt() {
+  if (!attempt) return;
+  attempt.cancelled = true;
+  clearTimeout(attempt.timer);
+  clearInterval(attempt.clock);
+  if (attempt.recorder?.state === 'recording') attempt.recorder.stop();
+  attempt.stream?.getTracks().forEach((track) => track.stop());
+  attempt = null;
+  controller?.abort();
+}
+function reset(id) {
+  generation++;
+  cancelAttempt();
+  videoId = id;
+  cues = []; rows = []; active = -1;
+  $('list').replaceChildren(); $('empty').hidden = false;
+  $('video-title').textContent = '打开 YouTube 视频开始练习';
+  $('source').textContent = '英文字幕';
+}
+
+async function health() {
+  try {
+    const r = await fetch(`${API}/healthz`, { signal: AbortSignal.timeout(3000) });
+    if (!r.ok || (await r.json()).status !== 'ok') throw new Error();
+    $('connection').textContent = '本机评分已连接'; $('connection').className = 'quiet ready';
+    return true;
+  } catch {
+    $('connection').textContent = '评分服务未连接'; $('connection').className = 'quiet error';
+    return false;
+  }
+}
+
+function showWord(row, index) {
+  const word = row.result.words[index];
+  row.wordButtons.forEach((button, i) => button.setAttribute('aria-pressed', String(i === index)));
+  const detail = row.wordDetail;
+  detail.replaceChildren(el('h2', '', word.text), el('p', grade(word.prob), `单词评分 ${percent(word.prob)} / 100`));
+  if (word.omitted) detail.append(el('p', 'poor', '未读出'));
+  if (Number.isFinite(word.stress_prob)) detail.append(el('p', '', `重音 ${percent(word.stress_prob)} / 100`));
+  if (word.syllables?.length) {
+    const syllables = el('div', 'syllables');
+    syllables.setAttribute('aria-label', '音节与预期重音');
+    word.syllables.forEach((syllable, i) => {
+      const stress = {
+        0: { mark: '', label: '无重音', className: '' },
+        1: { mark: 'ˈ', label: '主重音', className: 'primary-stress' },
+        2: { mark: 'ˌ', label: '次重音', className: 'secondary-stress' },
+      }[syllable.stress_expected] || { mark: '', label: '重音未知', className: '' };
+      const name = syllable.text || `音节 ${i + 1}`;
+      const item = el('span', `syllable ${stress.className}`);
+      item.title = `${name} · 预期${stress.label}`;
+      item.append(el('span', 'syllable-name', `${stress.mark}${name}`), el('small', '', stress.label));
+      syllables.append(item);
+    });
+    detail.append(el('p', 'section-label', '预期重音'), syllables);
+  }
+  if (!word.phones?.length) { detail.append(el('p', '', '这次没有返回音素评分。')); return; }
+  const chart = el('div', 'phone-chart');
+  chart.setAttribute('role', 'list');
+  chart.setAttribute('aria-label', '音素评分，每项满分 100');
+  for (const phone of word.phones) {
+    const scored = Number.isFinite(phone.prob);
+    const item = el('div', `phone-column ${grade(phone.prob)}`);
+    item.setAttribute('role', 'listitem');
+    const description = `${phone.ipa}，${scored ? `${percent(phone.prob)} / 100` : '未评分'}`;
+    item.setAttribute('aria-label', description);
+    item.title = description;
+    const track = el('span', `phone-track${scored ? '' : ' unscored'}`);
+    const bar = el('span', 'phone-bar');
+    bar.style.height = `${scored ? Math.max(0, Math.min(1, phone.prob)) * 100 : 0}%`;
+    track.append(bar);
+    item.append(el('span', 'phone-score', percent(phone.prob)), track, el('span', 'phone-symbol', phone.ipa));
+    chart.append(item);
+  }
+  detail.append(el('p', 'section-label', '音素评分 / 100'), chart);
+}
+
+const warningText = { mostly_silence: '录音以静音为主', not_heard: '未识别到目标语音', too_quiet: '录音音量偏低', too_noisy: '背景噪声较大', too_short: '录音偏短，可能没有读完整', clipped: '录音音量过大' };
+function showResult(row, result) {
+  row.result = result;
+  row.details.replaceChildren();
+  const summary = el('div', 'score-summary');
+  summary.append(el('strong', '', percent(result.prob)), el('span', '', '/ 100 · 句子评分'));
+  row.details.append(summary);
+  const grid = el('div', 'score-grid');
+  const words = el('div', 'words');
+  row.wordDetail = el('div', 'word-detail');
+  row.wordButtons = result.words.map((word, index) => {
+    const button = el('button', `word ${grade(word.prob)}`);
+    button.setAttribute('aria-label', `${word.text}，${percent(word.prob)} 分，查看音素评分`);
+    button.append(el('b', '', word.text), el('small', '', word.omitted ? `${percent(word.prob)} · 漏读` : percent(word.prob)));
+    button.addEventListener('click', () => showWord(row, index));
+    words.append(button); return button;
+  });
+  grid.append(words, row.wordDetail); row.details.append(grid);
+  row.details.append(el('p', 'legend', '绿色 ≥80 · 黄色 50–79 · 红色 <50。点击单词查看音素。'));
+  if (result.warnings?.length) row.details.append(el('p', 'warning', result.warnings.map((w) => warningText[w] || w).join('；')));
+  if (result.words.length) showWord(row, 0);
+  expand(row, true);
+}
+function expand(row, open) {
+  row.details.hidden = !open;
+  row.expand.textContent = open ? '收起' : '展开';
+  row.expand.setAttribute('aria-expanded', String(open));
+}
+function syncButtons() {
+  rows.forEach((row) => {
+    const own = attempt?.row === row;
+    row.record.disabled = Boolean(attempt && (!own || attempt.phase !== 'recording'));
+    row.record.classList.toggle('recording', own && attempt.phase === 'recording');
+    row.record.textContent = own ? ({ preparing: '准备中', recording: '结束', scoring: '评分中' }[attempt.phase]) : '录音';
+    row.record.setAttribute('aria-label', own && attempt.phase === 'recording' ? '结束录音并评分' : `录音跟读 ${row.cue.text}`);
+    row.jump.disabled = row.sentence.disabled = Boolean(attempt);
+  });
+  $('refresh').disabled = Boolean(attempt);
+}
+function render() {
+  $('list').replaceChildren();
+  rows = cues.map((cue, index) => {
+    const article = el('article', 'cue');
+    const line = el('div', 'cue-row');
+    const jump = el('button', 'jump', '播放');
+    jump.append(el('span', '', stamp(cue.start)));
+    jump.setAttribute('aria-label', `跳到 ${stamp(cue.start)}`);
+    const sentence = el('button', 'sentence', cue.text); sentence.lang = 'en';
+    const record = el('button', 'record', '录音');
+    const toggle = el('button', 'expand', '展开'); toggle.setAttribute('aria-expanded', 'false');
+    const details = el('section', 'details'); details.id = `details-${index}`; details.hidden = true;
+    toggle.setAttribute('aria-controls', details.id);
+    details.append(el('p', 'detail-status', '点击录音，读完后再次点击。评分后可查看每个单词和音素。'));
+    const row = { cue, article, jump, sentence, record, expand: toggle, details, result: null };
+    const seek = () => { try { send({ type: 'seek', time: cue.start }); } catch (e) { status(e.message); } };
+    jump.onclick = sentence.onclick = seek;
+    toggle.onclick = () => expand(row, details.hidden);
+    record.onclick = () => recordClick(row);
+    line.append(jump, sentence, record, toggle); article.append(line, details); $('list').append(article);
+    return row;
+  });
+  $('empty').hidden = cues.length > 0;
+}
+
+function pauseVideo() {
+  return new Promise((resolve, reject) => {
+    const requestId = crypto.randomUUID();
+    const timer = setTimeout(() => { pendingPauses.delete(requestId); reject(new Error('视频暂停失败，请刷新视频页面再试。')); }, 3000);
+    pendingPauses.set(requestId, (ok) => { clearTimeout(timer); ok ? resolve() : reject(new Error('没有找到视频播放器。')); });
+    try { send({ type: 'pause', requestId }); } catch (e) { clearTimeout(timer); pendingPauses.delete(requestId); reject(e); }
+  });
+}
+
+async function decodeRecording(blob) {
+  const context = new AudioContext();
+  let decoded;
+  try { decoded = await context.decodeAudioData(await blob.arrayBuffer()); } finally { await context.close(); }
+  if (decoded.duration < 0.3) throw new Error('录音太短，请重新录制。');
+  const offline = new OfflineAudioContext(1, Math.ceil(decoded.duration * 16000), 16000);
+  const source = offline.createBufferSource(); source.buffer = decoded; source.connect(offline.destination); source.start();
+  const pcm = (await offline.startRendering()).getChannelData(0);
+  return new Blob([wav16(pcm)], { type: 'audio/wav' });
+}
+
+async function finishRecording(session, chunks) {
+  session.stream.getTracks().forEach((track) => track.stop());
+  clearTimeout(session.timer); clearInterval(session.clock);
+  if (session.cancelled || attempt !== session) return;
+  session.phase = 'scoring'; syncButtons(); status('正在评分…');
+  const requestController = new AbortController();
+  controller = requestController;
+  const timeout = setTimeout(() => requestController.abort(), 120000);
+  try {
+    const wav = await decodeRecording(new Blob(chunks, { type: session.recorder.mimeType }));
+    if (session.cancelled) return;
+    const query = new URLSearchParams({ text: session.row.cue.text, lang: 'en' });
+    const response = await fetch(`${API}/v1/score?${query}`, {
+      method: 'POST', headers: { 'Content-Type': 'audio/wav', 'X-Pronunciada-Client': '1' }, body: wav, signal: requestController.signal,
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || `评分失败（${response.status}）`);
+    if (!Array.isArray(result.words) || !Number.isFinite(result.prob)) throw new Error('评分服务返回格式不正确。');
+    if (session.cancelled || attempt !== session) return;
+    showResult(session.row, result); status('评分完成，点击单词查看音素分数。');
+  } catch (error) {
+    if (!session.cancelled) status(error.name === 'AbortError' ? '评分超时，请确认本机服务正常后重新录音。' : `评分失败。${error.message}`);
+  } finally {
+    clearTimeout(timeout);
+    if (attempt === session) { attempt = null; controller = null; syncButtons(); }
+  }
+}
+
+async function recordClick(row) {
+  if (attempt?.row === row && attempt.phase === 'recording') {
+    attempt.phase = 'scoring'; syncButtons(); attempt.recorder.stop(); return;
+  }
+  if (attempt) return;
+  const session = { row, phase: 'preparing', cancelled: false };
+  attempt = session; syncButtons();
+  try {
+    if (!await health()) throw new Error('请先运行项目里的 start-server.command，再点击录音。');
+    if (session.cancelled) return;
+    await pauseVideo();
+    if (session.cancelled) return;
+    status('正在请求麦克风…');
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
+    if (session.cancelled) { stream.getTracks().forEach((track) => track.stop()); return; }
+    session.stream = stream;
+    $('permission').hidden = true;
+    const chunks = [];
+    const recorder = new MediaRecorder(stream); session.recorder = recorder;
+    recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
+    recorder.onstop = () => finishRecording(session, chunks);
+    recorder.onerror = () => { cancelAttempt(); syncButtons(); status('录音设备出错，请重新连接麦克风后重试。'); };
+    recorder.start(250); session.phase = 'recording'; session.started = Date.now(); syncButtons();
+    session.clock = setInterval(() => status(`正在录音 ${Math.floor((Date.now() - session.started) / 1000)} 秒 · 再次点击结束`), 500);
+    status('正在录音 · 再次点击结束');
+    session.timer = setTimeout(() => { if (attempt === session && recorder.state === 'recording') recordClick(row); }, 60000);
+  } catch (error) {
+    session.stream?.getTracks().forEach((track) => track.stop());
+    if (attempt !== session) return;
+    attempt = null; syncButtons();
+    if (error.name === 'NotAllowedError' || error.name === 'PermissionDismissedError') {
+      status('需要麦克风权限。点击下方按钮，在授权页允许后返回录音。'); $('permission').hidden = false;
+    } else status(error.name === 'NotFoundError' ? '没有找到麦克风，请连接麦克风后重试。' : error.message);
+  }
+}
+
+function receive(message) {
+  if (message.type === 'paused') { pendingPauses.get(message.requestId)?.(message.ok); pendingPauses.delete(message.requestId); return; }
+  if (message.type === 'navigation') { reset(message.videoId); request(); return; }
+  if (message.type === 'captions') {
+    if (message.videoId !== videoId) reset(message.videoId);
+    const next = normalizeCues(message.cues);
+    if (!next.length) return;
+    // Keep completed scores and ongoing recording when the player repeats the same track.
+    if (attempt || (cues.length && JSON.stringify(next) === JSON.stringify(cues))) return;
+    clearTimeout(loadTimer); cues = next;
+    $('video-title').textContent = message.title || 'YouTube 跟读';
+    $('source').textContent = `${message.source} · ${cues.length} 段`;
+    render(); status('点击播放听原声，点击录音开始跟读。');
+  }
+  if (message.type === 'error' && !attempt && !cues.length) { clearTimeout(loadTimer); status(message.message); }
+  if (message.type === 'time' && message.videoId === videoId) {
+    const index = currentCue(cues, message.time);
+    if (index === active) return;
+    rows[active]?.article.classList.remove('active'); active = index;
+    const row = rows[index]; row?.article.classList.add('active');
+    if (row && !attempt && Date.now() - lastScroll > 4000) row.article.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+}
+function request() {
+  clearTimeout(loadTimer);
+  try {
+    send({ type: 'load' }); status('正在读取英文字幕…');
+    loadTimer = setTimeout(() => { if (!cues.length) status('字幕读取超时。请打开视频英文 CC，再刷新字幕。'); }, 25000);
+  } catch (error) { status(error.message); }
+}
+async function bindTab(id) {
+  clearTimeout(reconnectTimer);
+  const oldPort = port; port = null; oldPort?.disconnect();
+  reset(null); tabId = id;
+  const epoch = generation;
+  let tab;
+  try { tab = await chrome.tabs.get(id); } catch { status('请打开 YouTube 视频。'); return; }
+  if (epoch !== generation) return;
+  if (!tab.url?.startsWith('https://www.youtube.com/watch?')) { status('请打开有英文字幕的 YouTube 视频。'); return; }
+  videoId = new URL(tab.url).searchParams.get('v');
+  const connection = chrome.tabs.connect(id, { name: 'pronunciada-panel' }); port = connection;
+  connection.onMessage.addListener((message) => { if (port === connection) receive(message); });
+  connection.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError;
+    if (port !== connection) return;
+    port = null; cancelAttempt(); syncButtons();
+    status('连接已断开。首次安装后请刷新 YouTube 页面。');
+  });
+  request();
+}
+
+$('refresh').onclick = () => { if (!attempt && tabId !== null) bindTab(tabId); };
+$('connection').onclick = async () => { if (!await health()) status('请运行 start-server.command，等待显示评分服务就绪。'); };
+$('permission').onclick = () => chrome.tabs.create({ url: chrome.runtime.getURL('permission.html') });
+window.addEventListener('wheel', () => { lastScroll = Date.now(); }, { passive: true });
+window.addEventListener('pointerdown', () => { lastScroll = Date.now(); }, { passive: true });
+window.addEventListener('keydown', () => { lastScroll = Date.now(); });
+window.addEventListener('pagehide', cancelAttempt);
+chrome.tabs.onActivated.addListener(({ tabId: id, windowId: activatedWindow }) => {
+  if (activatedWindow === windowId) bindTab(id);
+});
+chrome.tabs.onUpdated.addListener((id, change) => {
+  if (id === tabId && (change.status === 'complete' || change.url)) {
+    clearTimeout(reconnectTimer); reconnectTimer = setTimeout(() => bindTab(id), 500);
+  }
+});
+chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
+  if (tab) { windowId = tab.windowId; bindTab(tab.id); }
+});
+health();

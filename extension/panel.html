@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pronunciada · 字幕跟读</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <header>
+    <div class="heading"><h1>字幕跟读</h1><button id="refresh" class="quiet">刷新字幕</button></div>
+    <p id="video-title">打开 YouTube 视频开始练习</p>
+    <div class="toolbar"><span id="source">英文字幕</span><button id="connection" class="quiet" title="点击重新连接本机评分服务">连接评分服务…</button></div>
+  </header>
+  <main id="list" aria-label="字幕跟读列表"></main>
+  <div id="empty" class="empty"><strong>等待视频字幕</strong><p>打开有英文字幕的 YouTube 视频，然后点击刷新字幕。</p></div>
+  <footer><p id="status" role="status" aria-live="polite"></p><button id="permission" hidden>麦克风授权</button></footer>
+  <script src="core.js"></script>
+  <script src="panel.js" type="module"></script>
+</body>
+</html>
