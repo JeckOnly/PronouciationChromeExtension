@@ -2,8 +2,35 @@
   const CHANNEL = 'pronunciada-youtube-v1';
   const ports = new Set();
   let cached = null;
+  let playingClip = null, endTimer = null;
   const currentId = () => new URL(location.href).searchParams.get('v');
   const send = (data) => { for (const port of ports) { try { port.postMessage(data); } catch { ports.delete(port); } } };
+  function clearClip() {
+    clearTimeout(endTimer);
+    playingClip = null;
+  }
+  function checkClipEnd() {
+    if (!playingClip) return;
+    clearTimeout(endTimer);
+    const { video, videoId, end } = playingClip;
+    if (videoId !== currentId() || video !== document.querySelector('#movie_player video') || video.ended) {
+      clearClip();
+      return;
+    }
+    if (video.paused || video.seeking) return;
+    const remaining = end - video.currentTime;
+    if (remaining <= 0) {
+      clearClip();
+      video.pause();
+    } else if (video.playbackRate > 0) {
+      endTimer = setTimeout(checkClipEnd, Math.max(20, remaining * 1000 / video.playbackRate));
+    }
+  }
+  for (const event of ['playing', 'seeked', 'ratechange', 'timeupdate']) {
+    document.addEventListener(event, ({ target }) => {
+      if (playingClip?.video === target) checkClipEnd();
+    }, true);
+  }
   function requestCaptions() {
     window.postMessage({ channel: CHANNEL, direction: 'to-page', type: 'load' }, location.origin);
   }
@@ -42,16 +69,28 @@
         else requestCaptions();
       }
       if (message.type === 'seek' && video && Number.isFinite(message.time) && message.time >= 0) {
+        const videoId = currentId();
+        if (message.videoId && message.videoId !== videoId) return;
+        clearClip();
+        const clip = Number.isFinite(message.end) && message.end > message.time ? { video, videoId, end: message.end } : null;
+        playingClip = clip;
         video.currentTime = message.time;
-        video.play().catch(() => send({ type: 'error', message: '请先在 YouTube 播放器点击一次播放。' }));
+        video.play().catch(() => {
+          if (playingClip !== clip) return;
+          clearClip();
+          send({ type: 'error', message: '请先在 YouTube 播放器点击一次播放。' });
+        });
+        checkClipEnd();
       }
       if (message.type === 'pause') {
+        clearClip();
         video?.pause();
         port.postMessage({ type: 'paused', requestId: message.requestId, ok: Boolean(video) });
       }
     });
   });
   document.addEventListener('yt-navigate-finish', () => {
+    if (playingClip && playingClip.videoId !== currentId()) clearClip();
     if (cached?.videoId !== currentId()) { cached = null; send({ type: 'navigation', videoId: currentId() }); }
   });
   // Poll only while a panel is connected; also covers YouTube replacing the video element.

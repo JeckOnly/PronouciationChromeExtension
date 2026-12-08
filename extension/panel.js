@@ -3,6 +3,7 @@ const API = 'http://127.0.0.1:8765';
 const $ = (id) => document.getElementById(id);
 let port = null, tabId = null, videoId = null, generation = 0;
 let cues = [], rows = [], active = -1, attempt = null, controller = null;
+let selectedRow = null;
 let lastScroll = 0, loadTimer = null, reconnectTimer = null;
 let windowId = null;
 const pendingPauses = new Map();
@@ -33,20 +34,34 @@ function reset(id) {
   generation++;
   cancelAttempt();
   videoId = id;
-  cues = []; rows = []; active = -1;
+  cues = []; rows = []; active = -1; selectedRow = null;
   $('list').replaceChildren(); $('empty').hidden = false;
   $('video-title').textContent = '打开 YouTube 视频开始练习';
   $('source').textContent = '英文字幕';
 }
 
-async function health() {
+let healthRequest = null;
+function health() {
+  if (!healthRequest) healthRequest = checkHealth().finally(() => { healthRequest = null; });
+  return healthRequest;
+}
+
+async function checkHealth() {
+  const button = $('connection');
+  button.textContent = '正在连接评分服务…';
+  button.className = 'quiet';
   try {
-    const r = await fetch(`${API}/healthz`, { signal: AbortSignal.timeout(3000) });
+    // macOS queues this first request while it starts Python and loads the model.
+    const r = await fetch(`${API}/healthz`, { cache: 'no-store', signal: AbortSignal.timeout(60000) });
     if (!r.ok || (await r.json()).status !== 'ok') throw new Error();
-    $('connection').textContent = '本机评分已连接'; $('connection').className = 'quiet ready';
+    button.textContent = '本机评分已连接'; button.className = 'quiet ready';
+    button.title = '点击重新连接本机评分服务';
     return true;
-  } catch {
-    $('connection').textContent = '评分服务未连接'; $('connection').className = 'quiet error';
+  } catch (error) {
+    button.textContent = '评分服务未连接'; button.className = 'quiet error';
+    button.title = error.name === 'TimeoutError'
+      ? '评分服务启动超时，点击重试。若多次超时，请查看项目 .cache/autostart.log。'
+      : '点击重试。macOS 首次使用请在项目目录运行 bash start-server.command --install-autostart；手动启动可运行 bash start-server.command。';
     return false;
   }
 }
@@ -117,12 +132,16 @@ function showResult(row, result) {
   row.details.append(el('p', 'legend', '绿色 ≥80 · 黄色 50–79 · 红色 <50。点击单词查看音素。'));
   if (result.warnings?.length) row.details.append(el('p', 'warning', result.warnings.map((w) => warningText[w] || w).join('；')));
   if (result.words.length) showWord(row, 0);
-  expand(row, true);
+  if (row === selectedRow) expand(row, true);
 }
 function expand(row, open) {
   row.details.hidden = !open;
   row.expand.textContent = open ? '收起' : '展开';
   row.expand.setAttribute('aria-expanded', String(open));
+}
+function selectRow(row) {
+  if (selectedRow && selectedRow !== row) expand(selectedRow, false);
+  selectedRow = row;
 }
 function syncButtons() {
   rows.forEach((row) => {
@@ -136,24 +155,32 @@ function syncButtons() {
   $('refresh').disabled = Boolean(attempt);
 }
 function render() {
+  selectedRow = null;
   $('list').replaceChildren();
   rows = cues.map((cue, index) => {
     const article = el('article', 'cue');
     const line = el('div', 'cue-row');
     const jump = el('button', 'jump', '播放');
     jump.append(el('span', '', stamp(cue.start)));
-    jump.setAttribute('aria-label', `跳到 ${stamp(cue.start)}`);
+    jump.setAttribute('aria-label', `播放 ${stamp(cue.start)} 的字幕`);
     const sentence = el('button', 'sentence', cue.text); sentence.lang = 'en';
     const record = el('button', 'record', '录音');
     const toggle = el('button', 'expand', '展开'); toggle.setAttribute('aria-expanded', 'false');
     const details = el('section', 'details'); details.id = `details-${index}`; details.hidden = true;
     toggle.setAttribute('aria-controls', details.id);
-    details.append(el('p', 'detail-status', '点击录音，读完后再次点击。评分后可查看每个单词和音素。'));
+    details.append(el('p', 'detail-status', '录音时长为字幕时长加 2 秒，到时自动评分，也可点击“结束”提前提交。'));
     const row = { cue, article, jump, sentence, record, expand: toggle, details, result: null };
-    const seek = () => { try { send({ type: 'seek', time: cue.start }); } catch (e) { status(e.message); } };
+    const seek = () => {
+      selectRow(row);
+      const playbackStart = Math.max(0, cue.start - 1);
+      try { send({ type: 'seek', videoId, time: playbackStart, end: cue.end }); } catch (e) { status(e.message); }
+    };
     jump.onclick = sentence.onclick = seek;
-    toggle.onclick = () => expand(row, details.hidden);
-    record.onclick = () => recordClick(row);
+    toggle.onclick = () => {
+      if (details.hidden) { selectRow(row); expand(row, true); }
+      else selectRow(null);
+    };
+    record.onclick = () => { selectRow(row); return recordClick(row); };
     line.append(jump, sentence, record, toggle); article.append(line, details); $('list').append(article);
     return row;
   });
@@ -199,7 +226,8 @@ async function finishRecording(session, chunks) {
     if (!response.ok) throw new Error(result.error || `评分失败（${response.status}）`);
     if (!Array.isArray(result.words) || !Number.isFinite(result.prob)) throw new Error('评分服务返回格式不正确。');
     if (session.cancelled || attempt !== session) return;
-    showResult(session.row, result); status('评分完成，点击单词查看音素分数。');
+    showResult(session.row, result);
+    status(session.row.details.hidden ? '评分完成，可展开该条字幕查看分数。' : '评分完成，点击单词查看音素分数。');
   } catch (error) {
     if (!session.cancelled) status(error.name === 'AbortError' ? '评分超时，请确认本机服务正常后重新录音。' : `评分失败。${error.message}`);
   } finally {
@@ -208,15 +236,23 @@ async function finishRecording(session, chunks) {
   }
 }
 
+function stopRecording(session) {
+  if (attempt !== session || session.recorder.state !== 'recording') return;
+  clearTimeout(session.timer); clearInterval(session.clock);
+  session.phase = 'scoring';
+  session.recorder.stop();
+  syncButtons();
+}
+
 async function recordClick(row) {
   if (attempt?.row === row && attempt.phase === 'recording') {
-    attempt.phase = 'scoring'; syncButtons(); attempt.recorder.stop(); return;
+    stopRecording(attempt); return;
   }
   if (attempt) return;
   const session = { row, phase: 'preparing', cancelled: false };
   attempt = session; syncButtons();
   try {
-    if (!await health()) throw new Error('请先运行项目里的 start-server.command，再点击录音。');
+    if (!await health()) throw new Error($('connection').title);
     if (session.cancelled) return;
     await pauseVideo();
     if (session.cancelled) return;
@@ -230,10 +266,13 @@ async function recordClick(row) {
     recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
     recorder.onstop = () => finishRecording(session, chunks);
     recorder.onerror = () => { cancelAttempt(); syncButtons(); status('录音设备出错，请重新连接麦克风后重试。'); };
-    recorder.start(250); session.phase = 'recording'; session.started = Date.now(); syncButtons();
-    session.clock = setInterval(() => status(`正在录音 ${Math.floor((Date.now() - session.started) / 1000)} 秒 · 再次点击结束`), 500);
-    status('正在录音 · 再次点击结束');
-    session.timer = setTimeout(() => { if (attempt === session && recorder.state === 'recording') recordClick(row); }, 60000);
+    const durationMs = Math.round((row.cue.end - row.cue.start + 2) * 1000);
+    recorder.start(250);
+    session.timer = setTimeout(() => stopRecording(session), durationMs);
+    const deadline = Date.now() + durationMs;
+    const countdown = () => status(`正在录音 · 剩余 ${Math.max(0, Math.ceil((deadline - Date.now()) / 1000))} 秒，可提前结束`);
+    session.phase = 'recording'; syncButtons();
+    countdown(); session.clock = setInterval(countdown, 250);
   } catch (error) {
     session.stream?.getTracks().forEach((track) => track.stop());
     if (attempt !== session) return;
@@ -296,7 +335,7 @@ async function bindTab(id) {
 }
 
 $('refresh').onclick = () => { if (!attempt && tabId !== null) bindTab(tabId); };
-$('connection').onclick = async () => { if (!await health()) status('请运行 start-server.command，等待显示评分服务就绪。'); };
+$('connection').onclick = async () => { if (!await health()) status($('connection').title); };
 $('permission').onclick = () => chrome.tabs.create({ url: chrome.runtime.getURL('permission.html') });
 window.addEventListener('wheel', () => { lastScroll = Date.now(); }, { passive: true });
 window.addEventListener('pointerdown', () => { lastScroll = Date.now(); }, { passive: true });
