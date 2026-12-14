@@ -8,7 +8,8 @@
 
   function publish(cues, id, source) {
     if (!cues.length || id !== videoId()) return false;
-    cached = { type: 'captions', videoId: id, title: document.title.replace(/ - YouTube$/, ''), cues, source };
+    const duration = document.querySelector('#movie_player video')?.duration;
+    cached = { type: 'captions', videoId: id, title: document.title.replace(/ - YouTube$/, ''), cues, source, duration };
     emit(cached);
     return true;
   }

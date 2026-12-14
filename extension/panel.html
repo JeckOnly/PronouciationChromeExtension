@@ -8,12 +8,35 @@
 </head>
 <body>
   <header>
-    <div class="heading"><h1>字幕跟读</h1><button id="refresh" class="quiet">刷新字幕</button></div>
-    <p id="video-title">打开 YouTube 视频开始练习</p>
-    <div class="toolbar"><span id="source">英文字幕</span><button id="connection" class="quiet" title="点击重新连接本机评分服务">连接评分服务…</button></div>
+    <div class="heading">
+      <span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+      <strong class="brand" lang="en">Pronunciada</strong>
+      <button id="connection" class="quiet" title="点击重新连接本机评分服务">连接评分服务…</button>
+      <button id="refresh" aria-label="刷新字幕" title="刷新字幕">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 12a9 9 0 0 1 15-6.7L21 8m0-5v5h-5M21 12a9 9 0 0 1-15 6.7L3 16m5 0H3v5"/>
+        </svg>
+      </button>
+    </div>
+    <div id="video" hidden>
+      <img id="thumbnail" width="84" height="49" alt="" referrerpolicy="no-referrer" hidden>
+      <div class="info">
+        <p id="video-title"></p>
+        <div class="meta"><span class="youtube" aria-hidden="true"></span><span id="source"></span></div>
+      </div>
+    </div>
+    <div id="summary" hidden>
+      <h1>字幕跟读</h1>
+      <span id="progress"></span>
+      <progress id="meter" aria-label="已练习的字幕数" value="0" max="1"></progress>
+    </div>
   </header>
   <main id="list" aria-label="字幕跟读列表"></main>
-  <div id="empty" class="empty"><strong>等待视频字幕</strong><p>打开有英文字幕的 YouTube 视频，然后点击刷新字幕。</p></div>
+  <div id="empty" class="empty">
+    <span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+    <strong>等待视频字幕</strong>
+    <p>打开有英文字幕的 YouTube 视频，<br>再点右上角刷新字幕。</p>
+  </div>
   <footer><p id="status" role="status" aria-live="polite"></p><button id="permission" hidden>麦克风授权</button></footer>
   <script src="core.js"></script>
   <script src="panel.js" type="module"></script>
