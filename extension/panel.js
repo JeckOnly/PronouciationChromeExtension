@@ -7,6 +7,7 @@ let selectedRow = null;
 let lastScroll = 0, loadTimer = null, reconnectTimer = null;
 let windowId = null;
 const pendingPauses = new Map();
+let playback = null;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -61,7 +62,7 @@ function cancelAttempt() {
 function reset(id) {
   generation++;
   cancelAttempt();
-  window.speechSynthesis?.cancel();
+  stopPreview();
   videoId = id;
   cues = []; rows = []; active = -1; selectedRow = null;
   $('list').replaceChildren(); $('empty').hidden = false;
@@ -97,10 +98,10 @@ async function checkHealth() {
 }
 
 function pronounce(text) {
+  stopPreview();
   const synth = window.speechSynthesis;
   const voices = synth?.getVoices().filter(voice => voice.localService && /^en(-|$)/i.test(voice.lang));
   if (!voices?.length) return status('没有可用的本机英语语音，请在系统设置中安装英语语音。');
-  synth.cancel();
   const utterance = new SpeechSynthesisUtterance(text);
   utterance.voice = voices.find(voice => voice.lang === 'en-US') || voices[0];
   utterance.lang = utterance.voice.lang;
@@ -111,7 +112,111 @@ function pronounce(text) {
   synth.speak(utterance);
 }
 
+function stopPreview() {
+  window.speechSynthesis?.cancel();
+  if (!playback) return;
+  const { source, context, button } = playback;
+  playback = null;
+  if (source) {
+    source.onended = null;
+    source.stop();
+    source.disconnect();
+  }
+  void context.close();
+  button.setAttribute('aria-pressed', 'false');
+  button.textContent = '听自己';
+}
+
+async function playWord(row, button, start, end) {
+  if (attempt) return;
+  const wasPlaying = playback?.button === button;
+  stopPreview();
+  if (wasPlaying) return;
+  let context;
+  try {
+    context = new AudioContext();
+    playback = { context, button };
+    button.setAttribute('aria-pressed', 'true');
+    button.textContent = '停止';
+    await Promise.all([context.resume(), port && pauseVideo()]);
+    // Another click, a new recording or navigation may have cancelled this preview.
+    if (playback?.context !== context) return;
+    const source = context.createBufferSource();
+    source.buffer = row.recording;
+    source.connect(context.destination);
+    source.onended = () => { if (playback?.source === source) stopPreview(); };
+    source.start(0, start, end - start);
+    playback.source = source;
+  } catch {
+    if (playback?.context !== context) return;
+    stopPreview();
+    status('录音回放失败，请重新选择单词再试。');
+  }
+}
+
+function weakestIndex(items) {
+  let best = -1;
+  items.forEach((item, i) => {
+    if (!item.omitted && Number.isFinite(item.prob) && (best === -1 || item.prob < items[best].prob)) best = i;
+  });
+  return best;
+}
+
+function playbackRange(word, recording) {
+  const { clip_start: start, clip_end: end } = word;
+  if (!recording || word.omitted || !Number.isFinite(start) || !Number.isFinite(end)) return null;
+  const stop = Math.min(end, recording.duration);
+  return start >= 0 && start < stop ? [start, stop] : null;
+}
+
+function addReplay(row, index, heading) {
+  const word = row.result.words[index];
+  const range = playbackRange(word, row.recording);
+  row.replay = null;
+  if (!range) {
+    if (row.recording && !word.omitted) heading.append(el('span', 'clip-note', '未定位到录音'));
+    return;
+  }
+  const [first, last] = word.clip_words || [index, index];
+  const phrase = row.result.words.slice(first, last + 1).map(w => w.text).join(' ');
+  const replay = el('button', 'replay', '听自己');
+  replay.setAttribute('aria-label', '回放我的录音 ' + phrase);
+  replay.setAttribute('aria-pressed', 'false');
+  replay.title = '回放我的录音 · ' + phrase;
+  replay.disabled = Boolean(attempt);
+  replay.onclick = () => playWord(row, replay, ...range);
+  heading.append(replay);
+  row.replay = replay;
+  if (first !== last) row.wordDetail.append(el('p', 'clip-note', '短词连同相邻词播放 · ' + phrase));
+}
+
+// Describe the target sound without guessing which sound the learner actually made.
+const phoneHints = {
+  'i': '舌前部抬高，嘴角向两侧舒展。', 'ɪ': '舌前部稍抬，嘴唇放松，发音短促。',
+  'ɛ': '嘴微张，舌前部稍抬。', 'æ': '下巴放低，舌头靠前，嘴角稍展开。',
+  'ə': '舌头和嘴唇放松，轻轻带过。', 'ɜ˞': '舌身稍向后收，舌尖不碰上腭。',
+  'ɑ': '张开嘴，舌身放低并稍向后收。', 'ɔ': '嘴唇拢圆，舌后部稍抬。',
+  'ʊ': '嘴唇稍圆，舌后部放松。', 'u': '舌后部抬高，嘴唇收圆。',
+  'eɪ': '从半开的口形滑向 /ɪ/。', 'aɪ': '从张口滑向 /ɪ/，下巴逐渐抬起。',
+  'oʊ': '嘴唇逐渐收圆，滑向 /ʊ/。', 'aʊ': '从张口滑向 /ʊ/，嘴唇收圆。',
+  'ɔɪ': '从圆唇的 /ɔ/ 滑向 /ɪ/。',
+  'p': '双唇闭合后放开，声带不振动。', 'b': '双唇闭合后放开，带上声带振动。',
+  't': '舌尖轻抵上齿龈再放开，声带不振动。', 'd': '舌尖轻抵上齿龈再放开，带上声带振动。',
+  'k': '舌后部抵住软腭再放开，声带不振动。', 'g': '舌后部抵住软腭再放开，带上声带振动。',
+  'f': '上齿轻触下唇，让气流从缝隙吹出。', 'v': '上齿轻触下唇，送气时振动声带。',
+  'θ': '舌尖轻放在上下齿间，向外送气。', 'ð': '舌尖轻放在上下齿间，送气时振动声带。',
+  's': '舌尖靠近上齿龈，让气流从窄缝吹出。', 'z': '保持 /s/ 的口形，同时振动声带。',
+  'ʃ': '嘴唇稍向前拢，舌头靠近上齿龈后方送气。', 'ʒ': '保持 /ʃ/ 的口形，同时振动声带。',
+  'tʃ': '舌尖抵住上齿龈后方，再接 /ʃ/。', 'dʒ': '舌尖抵住上齿龈后方，再接 /ʒ/。',
+  'h': '喉咙放松，轻轻呼气。', 'j': '舌前部抬高，快速滑向后面的元音。',
+  'w': '嘴唇先收圆，再快速放开。', 'ɹ': '舌身稍后收，舌尖不碰上腭。',
+  'l': '舌尖抵住上齿龈，让气流从舌头两侧通过。', 'l̴': '舌后部抬起，气流从舌头两侧通过。',
+  'm': '双唇闭合，让气流从鼻腔通过。', 'n': '舌尖抵住上齿龈，让气流从鼻腔通过。',
+  'ŋ': '舌后部抵住软腭，让气流从鼻腔通过。',
+};
+
 function showWord(row, index) {
+  stopPreview();
   const word = row.result.words[index];
   row.wordButtons.forEach((button, i) => button.setAttribute('aria-pressed', String(i === index)));
   const detail = row.wordDetail;
@@ -147,13 +252,18 @@ function showWord(row, index) {
   if (Number.isFinite(word.stress_prob)) {
     heading.append(el('span', 'stress ' + grade(word.stress_prob), '重音 ' + percent(word.stress_prob)));
   }
+  addReplay(row, index, heading);
+  if (word.omitted) return;
   if (!word.phones?.length) { detail.append(el('p', '', '这次没有返回音素评分。')); return; }
+  const weakest = word.phones[weakestIndex(word.phones)];
+  const focus = weakest?.prob < 0.8 ? weakest : null;
   const chart = el('div', 'phone-chart');
   chart.setAttribute('role', 'list');
   chart.setAttribute('aria-label', '音素评分，每项满分 100');
   for (const phone of word.phones) {
     const scored = Number.isFinite(phone.prob);
     const item = el('div', `phone-column ${grade(phone.prob)}`);
+    item.classList.toggle('focus-phone', phone === focus);
     item.setAttribute('role', 'listitem');
     const description = `${phone.ipa}，${scored ? `${percent(phone.prob)} / 100` : '未评分'}`;
     item.setAttribute('aria-label', description);
@@ -166,16 +276,41 @@ function showWord(row, index) {
     chart.append(item);
   }
   detail.append(chart);
+  if (focus) {
+    const tip = el('div', 'practice-tip');
+    tip.append(el('strong', '', `重点练习 /${focus.ipa}/`));
+    const hint = phoneHints[focus.ipa];
+    if (hint) tip.append(el('span', '', hint));
+    detail.append(tip);
+  }
+}
+
+function showMetrics(details, { scores, fluency, completeness }) {
+  const items = [
+    ['准确度', scores?.accuracy], ['流利度', scores?.fluency ?? fluency],
+    ['韵律', scores?.prosodic], ['完整度', completeness],
+  ];
+  if (!items.some(([, value]) => Number.isFinite(value))) return;
+  const metrics = el('dl', 'metrics');
+  for (const [name, value] of items) {
+    const item = el('div', grade(value));
+    item.append(el('dt', '', name), el('dd', '', percent(value)));
+    metrics.append(item);
+  }
+  details.append(metrics);
 }
 
 const warningText = { mostly_silence: '录音以静音为主', not_heard: '未识别到目标语音', too_quiet: '录音音量偏低', too_noisy: '背景噪声较大', too_short: '录音偏短，可能没有读完整', clipped: '录音音量过大' };
-function showResult(row, result) {
+function showResult(row, result, recording) {
   row.result = result;
+  row.replay = null;
+  row.recording = result.words.some(word => playbackRange(word, recording)) ? recording : null;
   row.article.classList.toggle('scored', true);
   updateProgress();
   row.details.replaceChildren();
   const summary = el('h2', 'score-summary', `句子评分 ${percent(result.prob)} / 100`);
   row.details.append(summary);
+  showMetrics(row.details, result);
   const words = el('div', 'words');
   const tokens = row.cue.text.split(/\s+/);
   const aligned = tokens.length === result.words.length && tokens.every((token, i) =>
@@ -184,15 +319,18 @@ function showResult(row, result) {
   row.wordDetail = el('div', 'word-detail');
   row.wordButtons = result.words.map((word, index) => {
     const button = el('button', `word ${grade(word.prob)}`);
-    button.setAttribute('aria-label', `${word.text}，${percent(word.prob)} 分，查看音素评分`);
+    button.setAttribute('aria-label', word.omitted ? `${word.text}，漏读，查看示范` : `${word.text}，${percent(word.prob)} 分，查看音素评分`);
     button.append(el('b', '', aligned ? tokens[index] : word.text), el('small', '', word.omitted ? `${percent(word.prob)} · 漏读` : percent(word.prob)));
     button.onclick = () => showWord(row, index);
     words.append(button); return button;
   });
   if (result.words.length) {
     row.details.append(words, row.wordDetail);
-    const practice = result.words.findIndex(word => word.omitted || (Number.isFinite(word.prob) && word.prob < 0.8));
+    const practice = weakestIndex(result.words);
     showWord(row, Math.max(0, practice));
+    if (recording && !row.recording && practice !== -1) {
+      row.details.append(el('p', 'detail-status', '未能定位单词录音，可重新跟读或检查评分服务版本。'));
+    }
   } else {
     row.details.append(el('p', 'detail-status', '本次没有单词评分，可以重新跟读。'));
   }
@@ -212,7 +350,10 @@ function expand(row, open) {
   if (open) row.article.scrollIntoView?.({ block: 'nearest' });
 }
 function selectRow(row) {
-  if (selectedRow && selectedRow !== row) expand(selectedRow, false);
+  if (selectedRow && selectedRow !== row) {
+    stopPreview();
+    expand(selectedRow, false);
+  }
   selectedRow = row;
 }
 function syncButtons() {
@@ -227,10 +368,12 @@ function syncButtons() {
     row.record.title = own && attempt.phase === 'recording' ? '结束录音并评分' : '录音跟读';
     row.record.setAttribute('aria-label', row.record.title + ' ' + row.cue.text);
     row.jump.disabled = row.sentence.disabled = row.listen.disabled = Boolean(attempt);
+    if (row.replay) row.replay.disabled = Boolean(attempt);
   });
   $('refresh').disabled = Boolean(attempt);
 }
 function render() {
+  stopPreview();
   selectedRow = null;
   $('list').replaceChildren();
   rows = cues.map((cue, index) => {
@@ -251,7 +394,7 @@ function render() {
     details.append(el('p', 'detail-status', '录音时长为字幕时长加 2 秒，到时自动评分，也可点击“结束”提前提交。'));
     const row = { cue, article, jump, sentence, record, listen, expand: toggle, details, result: null };
     const seek = () => {
-      window.speechSynthesis?.cancel();
+      stopPreview();
       selectRow(row);
       const playbackStart = Math.max(0, cue.start - 1);
       try { send({ type: 'seek', videoId, time: playbackStart, end: cue.end }); } catch (e) { status(e.message); }
@@ -286,8 +429,7 @@ async function decodeRecording(blob) {
   if (decoded.duration < 0.3) throw new Error('录音太短，请重新录制。');
   const offline = new OfflineAudioContext(1, Math.ceil(decoded.duration * 16000), 16000);
   const source = offline.createBufferSource(); source.buffer = decoded; source.connect(offline.destination); source.start();
-  const pcm = (await offline.startRendering()).getChannelData(0);
-  return new Blob([wav16(pcm)], { type: 'audio/wav' });
+  return offline.startRendering();
 }
 
 async function finishRecording(session, chunks) {
@@ -299,17 +441,22 @@ async function finishRecording(session, chunks) {
   controller = requestController;
   const timeout = setTimeout(() => requestController.abort(), 120000);
   try {
-    const wav = await decodeRecording(new Blob(chunks, { type: session.recorder.mimeType }));
+    const recording = await decodeRecording(new Blob(chunks, { type: session.recorder.mimeType }));
     if (session.cancelled) return;
     const query = new URLSearchParams({ text: session.row.cue.text, lang: 'en' });
     const response = await fetch(`${API}/v1/score?${query}`, {
-      method: 'POST', headers: { 'Content-Type': 'audio/wav', 'X-Pronunciada-Client': '1' }, body: wav, signal: requestController.signal,
+      method: 'POST', headers: { 'Content-Type': 'audio/wav', 'X-Pronunciada-Client': '1' },
+      body: wav16(recording.getChannelData(0)), signal: requestController.signal,
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || `评分失败（${response.status}）`);
     if (!Array.isArray(result.words) || !Number.isFinite(result.prob)) throw new Error('评分服务返回格式不正确。');
     if (session.cancelled || attempt !== session) return;
-    showResult(session.row, result);
+    if (result.audio?.issues?.includes('not_heard')) {
+      status('未识别到目标语音，请检查麦克风后重新跟读。');
+      return;
+    }
+    showResult(session.row, result, recording);
     status(session.row.details.hidden ? '评分完成，点击分数查看详情。' : '评分完成，点击单词查看音素分数。', true);
   } catch (error) {
     if (!session.cancelled) status(error.name === 'AbortError' ? '评分超时，请确认本机服务正常后重新录音。' : `评分失败。${error.message}`);
@@ -332,7 +479,7 @@ async function recordClick(row) {
     stopRecording(attempt); return;
   }
   if (attempt) return;
-  window.speechSynthesis?.cancel();
+  stopPreview();
   const session = { row, phase: 'preparing', cancelled: false };
   attempt = session; syncButtons();
   try {
@@ -411,6 +558,7 @@ async function bindTab(id) {
   connection.onDisconnect.addListener(() => {
     void chrome.runtime.lastError;
     if (port !== connection) return;
+    stopPreview();
     port = null; cancelAttempt(); syncButtons();
     status('连接已断开。首次安装后请刷新 YouTube 页面。');
   });
@@ -423,7 +571,7 @@ $('permission').onclick = () => chrome.tabs.create({ url: chrome.runtime.getURL(
 window.addEventListener('wheel', () => { lastScroll = Date.now(); }, { passive: true });
 window.addEventListener('pointerdown', () => { lastScroll = Date.now(); }, { passive: true });
 window.addEventListener('keydown', () => { lastScroll = Date.now(); });
-window.addEventListener('pagehide', cancelAttempt);
+window.addEventListener('pagehide', () => { cancelAttempt(); stopPreview(); });
 chrome.tabs.onActivated.addListener(({ tabId: id, windowId: activatedWindow }) => {
   if (activatedWindow === windowId) bindTab(id);
 });

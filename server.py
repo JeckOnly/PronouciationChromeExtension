@@ -10,6 +10,29 @@ os.environ.setdefault("PRONUNCIADA_CACHE", str(Path(__file__).parent / ".cache" 
 from pronunciada.server import App, make_handler
 
 
+class PracticeApp(App):
+    def native(self, body, ctype, query):
+        result = super().native(body, ctype, query)
+        words = result["words"]
+        # The panel posts a raw WAV. Keep the existing scoring API for other clients.
+        if ctype.partition(";")[0].strip().lower() != "audio/wav" or all(w["omitted"] for w in words):
+            return result
+        try:
+            # Share the upstream scorer and its inference lock across panel windows.
+            with self._lock:
+                timing = self.scorer(result["lang"]).timings(body, result["text"])
+        except Exception as error:
+            # A failed alignment should never discard a valid score or log the sentence.
+            print(f"单词切片不可用 ({type(error).__name__})", file=sys.stderr)
+            return result
+        if not timing.fits or [w.text for w in timing.words] != [w["text"] for w in words]:
+            return result
+        for word, span in zip(words, timing.words):
+            if span.found and not word["omitted"]:
+                word.update(clip_start=span.clip_start, clip_end=span.clip_end, clip_words=span.clip_words)
+        return result
+
+
 def allowed_origin(origin):
     if not origin:
         return True
@@ -54,7 +77,7 @@ def make_local_handler(app):
 
 
 def load_app():
-    app = App(max_bytes=4_000_000, threads=4)
+    app = PracticeApp(max_bytes=4_000_000, threads=4)
     print("正在加载英文评分模型，首次运行会下载约 52 MB…", flush=True)
     app.scorer("en")
     return app

@@ -12,7 +12,9 @@ fi
 if [ ! -x .venv/bin/python ]; then
   python3 -m venv .venv
 fi
-if ! .venv/bin/python -c 'from importlib.metadata import version; assert version("pronunciada") == "1.2.0"' >/dev/null 2>&1; then
+if ! .venv/bin/python -c 'from importlib.metadata import version
+from pathlib import Path
+raise SystemExit("pronunciada==" + version("pronunciada") != Path("requirements.txt").read_text().strip())' >/dev/null 2>&1; then
   .venv/bin/python -m pip install -r requirements.txt
 fi
 if [[ ${1:-} == --install-autostart ]]; then

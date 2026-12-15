@@ -57,7 +57,9 @@ def install():
     })
     loaded = subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
     if loaded and plist.exists() and plist.read_bytes() == config:
-        print("评分服务已配置为按需启动。")
+        # A running process may still have the previous library and handler in memory.
+        subprocess.run(["launchctl", "kickstart", "-k", service], check=True)
+        print("已重新加载按需启动的评分服务。")
         return
     if not loaded:
         with socket.socket() as probe:

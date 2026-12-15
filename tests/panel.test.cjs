@@ -57,7 +57,7 @@ for (const manual of [false, true]) {
         return { ok: true, json: async () => ({ prob: 1, words: [] }) };
       },
     });
-    page.decodeRecording = async () => new Blob();
+    page.decodeRecording = async () => ({ getChannelData: () => new Float32Array(8000) });
     page.send = message => {
       assert.equal(message.type, 'pause');
       page.receive({ type: 'paused', requestId: message.requestId, ok: true });

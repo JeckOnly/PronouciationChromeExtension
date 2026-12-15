@@ -1,1 +1,1 @@
-pronunciada==1.2.0
+pronunciada==1.3.1
